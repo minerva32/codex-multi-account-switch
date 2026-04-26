@@ -56,6 +56,26 @@ export class AccountManager {
 		this.activeIndex =
 			storage.accounts.length > 0 ? storage.activeIndex : null;
 		this.loaded = true;
+
+		// Migration: backfill chatgptUserId from cached accessToken for accounts
+		// persisted before this field existed. Cheap (JWT decode only) and avoids
+		// future identity collisions on Team/Business plans where two distinct
+		// members share chatgpt_account_id.
+		let migrated = 0;
+		for (const acc of this.accounts) {
+			if (acc.chatgptUserId || !acc.accessToken) continue;
+			const decoded = decodeJWT(acc.accessToken);
+			const userId = decoded?.[JWT_CLAIM_PATH]?.chatgpt_user_id;
+			if (userId) {
+				acc.chatgptUserId = userId;
+				migrated++;
+			}
+		}
+		if (migrated > 0) {
+			logDebug(`Backfilled chatgptUserId for ${migrated} legacy account(s)`);
+			this.scheduleSave();
+		}
+
 		logDebug(`Loaded ${this.accounts.length} accounts from disk`);
 	}
 
@@ -80,7 +100,8 @@ export class AccountManager {
 						? "rate-limited"
 						: "ok";
 				const health = this.healthTracker.getScore(i);
-				return `  [${i}]${active} ${a.email || a.accountId || "unknown"} (${status}, health=${health})`;
+				const id = a.email || a.chatgptUserId || a.accountId || "unknown";
+				return `  [${i}]${active} ${id} (${status}, health=${health})`;
 			})
 			.join("\n");
 	}
@@ -89,7 +110,9 @@ export class AccountManager {
 	 * Get a short label for the given account (for per-request logging).
 	 */
 	getAccountLabel(account: ManagedAccount): string {
-		return `[${account.index}] ${account.email || account.accountId || "unknown"}`;
+		const id =
+			account.email || account.chatgptUserId || account.accountId || "unknown";
+		return `[${account.index}] ${id}`;
 	}
 
 	/**
@@ -107,19 +130,39 @@ export class AccountManager {
 		await this.load();
 
 		const decoded = decodeJWT(tokens.access);
-		const accountId = decoded?.[JWT_CLAIM_PATH]?.chatgpt_account_id;
+		const authClaim = decoded?.[JWT_CLAIM_PATH];
+		const accountId = authClaim?.chatgpt_account_id;
+		const chatgptUserId = authClaim?.chatgpt_user_id;
 		// Email lives under the "https://api.openai.com/profile" claim, not top-level
 		const profileClaim = decoded?.["https://api.openai.com/profile"] as
 			| { email?: string }
 			| undefined;
 		const email = profileClaim?.email ?? (decoded?.email as string | undefined);
 
-		// Check if account already exists (by refresh token or accountId)
-		const existingIdx = this.accounts.findIndex(
-			(a) =>
-				a.refreshToken === tokens.refresh ||
-				(accountId && a.accountId === accountId),
-		);
+		// Identify existing account by, in priority order:
+		//   1. chatgpt_user_id  — unique per ChatGPT member, including across members
+		//      of the same Team/Business workspace. This is the correct identity key
+		//      and matches how openai/codex tracks per-user quotas.
+		//   2. refreshToken     — same OAuth credential being re-added.
+		//   3. chatgpt_account_id (legacy) — only as a last resort, and ONLY if the
+		//      existing record has no chatgptUserId yet (pre-migration). Without this
+		//      guard, two distinct members of the same Team workspace would collide
+		//      because they share chatgpt_account_id.
+		const existingIdx = this.accounts.findIndex((a) => {
+			if (chatgptUserId && a.chatgptUserId) {
+				return a.chatgptUserId === chatgptUserId;
+			}
+			if (a.refreshToken === tokens.refresh) return true;
+			if (
+				!a.chatgptUserId &&
+				!chatgptUserId &&
+				accountId &&
+				a.accountId === accountId
+			) {
+				return true;
+			}
+			return false;
+		});
 
 		if (existingIdx >= 0) {
 			// Update existing account
@@ -128,6 +171,7 @@ export class AccountManager {
 			existing.accessToken = tokens.access;
 			existing.accessTokenExpires = tokens.expires;
 			existing.accountId = accountId;
+			existing.chatgptUserId = chatgptUserId ?? existing.chatgptUserId;
 			existing.email = email || existing.email;
 			existing.enabled = true;
 			existing.consecutiveFailures = 0;
@@ -136,7 +180,7 @@ export class AccountManager {
 			this.healthTracker.reset(existingIdx);
 
 			logDebug(
-				`Updated existing account [${existingIdx}] ${existing.email || accountId || "unknown"}`,
+				`Updated existing account [${existingIdx}] ${existing.email || chatgptUserId || accountId || "unknown"}`,
 			);
 			// Save immediately to prevent data loss (process may exit soon after auth)
 			await this.saveToDisk();
@@ -151,6 +195,7 @@ export class AccountManager {
 			accessToken: tokens.access,
 			accessTokenExpires: tokens.expires,
 			accountId,
+			chatgptUserId,
 			addedAt: Date.now(),
 			lastUsed: 0,
 			enabled: true,
@@ -165,7 +210,7 @@ export class AccountManager {
 		}
 
 		logDebug(
-			`Added account [${newAccount.index}] ${email || accountId || "unknown"} (total: ${this.accounts.length})`,
+			`Added account [${newAccount.index}] ${email || chatgptUserId || accountId || "unknown"} (total: ${this.accounts.length})`,
 		);
 		// Save immediately to prevent data loss (process may exit soon after auth)
 		await this.saveToDisk();
@@ -269,10 +314,18 @@ export class AccountManager {
 		account.accessToken = result.access;
 		account.accessTokenExpires = result.expires;
 
-		// Update accountId if not set
+		// Backfill identity fields from refreshed JWT. We always re-read chatgptUserId
+		// (cheap, and lets us migrate accounts persisted before this field existed),
+		// but only overwrite accountId/email when missing to avoid clobbering edits.
+		const decoded = decodeJWT(result.access);
+		const authClaim = decoded?.[JWT_CLAIM_PATH];
+		if (authClaim?.chatgpt_user_id && !account.chatgptUserId) {
+			account.chatgptUserId = authClaim.chatgpt_user_id;
+		}
 		if (!account.accountId) {
-			const decoded = decodeJWT(result.access);
-			account.accountId = decoded?.[JWT_CLAIM_PATH]?.chatgpt_account_id;
+			account.accountId = authClaim?.chatgpt_account_id;
+		}
+		if (!account.email) {
 			const profileClaim = decoded?.["https://api.openai.com/profile"] as
 				| { email?: string }
 				| undefined;
@@ -398,6 +451,7 @@ export class AccountManager {
 			accessToken: a.accessToken,
 			accessTokenExpires: a.accessTokenExpires,
 			accountId: a.accountId,
+			chatgptUserId: a.chatgptUserId,
 			addedAt: a.addedAt,
 			lastUsed: a.lastUsed,
 			enabled: a.enabled,

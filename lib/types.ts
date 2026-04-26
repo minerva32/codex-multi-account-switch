@@ -93,7 +93,14 @@ export interface ParsedAuthInput {
 /** JWT payload with ChatGPT account info */
 export interface JWTPayload {
 	"https://api.openai.com/auth"?: {
+		/** ChatGPT workspace/team account ID (shared by all members of a Team workspace) */
 		chatgpt_account_id?: string;
+		/** ChatGPT user ID — unique per member (the correct identity for per-user quotas) */
+		chatgpt_user_id?: string;
+		/** Combined identifier "<user>__<account>" */
+		chatgpt_account_user_id?: string;
+		/** Plan type, e.g. "free", "plus", "team", "business" */
+		chatgpt_plan_type?: string;
 	};
 	email?: string;
 	[key: string]: unknown;
@@ -163,8 +170,15 @@ export interface StoredAccount {
 	accessToken?: string;
 	/** Access token expiry (ms timestamp) */
 	accessTokenExpires?: number;
-	/** ChatGPT account ID (from JWT) */
+	/** ChatGPT workspace/team account ID (from JWT). NOT a unique member identifier on Team plans. */
 	accountId?: string;
+	/**
+	 * ChatGPT user ID (from JWT). Unique per member, including across members of the
+	 * same Team workspace. This is the correct identity key for deduplication and
+	 * per-user quota tracking. Optional for backwards compatibility with accounts
+	 * persisted before this field existed; will be backfilled on next token refresh.
+	 */
+	chatgptUserId?: string;
 	/** Timestamp when account was added */
 	addedAt: number;
 	/** Timestamp of last successful use */
